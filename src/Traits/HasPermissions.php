@@ -30,8 +30,6 @@ trait HasPermissions
 
     private ?string $wildcardClass = null;
 
-    private array $wildcardPermissionsIndex;
-
     public static function bootHasPermissions(): void
     {
         static::deleting(function ($model) {
@@ -41,13 +39,17 @@ trait HasPermissions
 
             $teams = app(PermissionRegistrar::class)->teams;
             app(PermissionRegistrar::class)->teams = false;
-            if (! $model instanceof Permission) {
-                $model->permissions()->detach();
+
+            try {
+                if (! $model instanceof Permission) {
+                    $model->permissions()->detach();
+                }
+                if ($model instanceof Role) {
+                    $model->users()->detach();
+                }
+            } finally {
+                app(PermissionRegistrar::class)->teams = $teams;
             }
-            if ($model instanceof Role) {
-                $model->users()->detach();
-            }
-            app(PermissionRegistrar::class)->teams = $teams;
         });
     }
 
@@ -476,6 +478,7 @@ trait HasPermissions
 
         return $this->loadMissing('roles', 'roles.permissions')
             ->roles->flatMap(fn ($role) => $role->permissions)
+            ->unique(fn ($permission) => $permission->getKey())
             ->sort()->values();
     }
 
@@ -576,6 +579,11 @@ trait HasPermissions
         $permissionTypeColumn = Config::permissionTypeColumn();
 
         if ($model->exists) {
+            if ($teamPivot) {
+                // explicit reload in case team has been changed since last load
+                $this->load('permissions');
+            }
+
             $currentPermissions = $this->permissions
                 ->mapWithKeys(fn ($permission) => [$permission->getKey() => $permission->pivot->{$permissionTypeColumn}])
                 ->toArray();
@@ -599,16 +607,14 @@ trait HasPermissions
         } else {
             $class = $model::class;
             $saved = false;
+            $relation = $model->permissions();
 
             $class::saved(
-                function ($object) use ($permissions, $model, $permissionType, $teamPivot, $permissionTypeColumn, &$saved) {
+                function ($object) use ($permissions, $model, $permissionType, $teamPivot, $permissionTypeColumn, $relation, &$saved) {
                     if ($saved || $model->getKey() != $object->getKey()) {
                         return;
                     }
-                    $attachData = array_fill_keys($permissions, [$permissionTypeColumn => $permissionType]);
-                    $attachData = array_map(fn ($pivot) => $pivot + $teamPivot, $attachData);
-
-                    $model->permissions()->attach($attachData);
+                    $relation->syncWithPivotValues($permissions, [$permissionTypeColumn => $permissionType] + $teamPivot, false);
                     $model->unsetRelation('permissions');
                     $saved = true;
                 }
@@ -656,9 +662,13 @@ trait HasPermissions
     {
         $permissionType = enum_value($permissionType);
 
-        if ($this->getModel()->exists) {
-            $this->collectPermissions($permissions);
+        if (! $this->getModel()->exists) {
+            return $this->givePermissionToWithType($permissionType, $permissions);
+        }
 
+        $this->collectPermissions($permissions);
+
+        return $this->permissions()->getRelated()->getConnection()->transaction(function () use ($permissionType, $permissions) {
             if (Config::eventsEnabled()) {
                 $currentPermissions = $this->permissions()->get();
 
@@ -669,15 +679,15 @@ trait HasPermissions
                 $this->detachPermissions();
                 $this->setRelation('permissions', collect());
             }
-        }
 
-        return $this->givePermissionToWithType($permissionType, $permissions);
+            return $this->givePermissionToWithType($permissionType, $permissions);
+        });
     }
 
     /**
      * Revoke the given permission(s).
      *
-     * @param  Permission|Permission[]|string|string[]|BackedEnum  $permission
+     * @param  Permission|Permission[]|string|string[]|int|int[]|BackedEnum  $permission
      * @return $this
      */
     public function revokePermissionTo($permission): static
@@ -724,11 +734,21 @@ trait HasPermissions
         }
 
         if (is_array($permissions)) {
-            $permissions = array_map(fn ($permission) => $permission instanceof Permission ? $permission->name : enum_value($permission), $permissions);
+            [$models, $permissions] = collect($permissions)
+                ->partition(fn ($permission) => $permission instanceof Permission);
 
-            return $this->getPermissionClass()::whereIn('name', $permissions)
-                ->whereIn('guard_name', $this->getGuardNames())
-                ->get();
+            [$ids, $names] = $permissions->map(fn ($permission) => enum_value($permission))
+                ->partition(fn ($permission) => is_int($permission) || PermissionRegistrar::isUid($permission));
+
+            $permissionClass = $this->getPermissionClass();
+
+            return $permissionClass::query()
+                ->where(fn (Builder $query) => $query
+                    ->whereIn('name', $names->all())
+                    ->orWhereIn((new $permissionClass)->getKeyName(), $ids->all())
+                )
+                ->where('guard_name', $this->getDefaultGuardName())
+                ->get()->merge($models);
         }
 
         return $permissions;

@@ -22,14 +22,14 @@ class CreateRoleCommand extends Command
     {
         $roleClass = app(RoleContract::class);
 
-        $teamIdAux = getPermissionsTeamId();
-        setPermissionsTeamId($this->option('team-id') ?: null);
-
         if (! $permissionRegistrar->teams && $this->option('team-id')) {
             $this->warn(__('permission::messages.teams_feature_disabled'));
 
             return self::SUCCESS;
         }
+
+        $teamIdAux = getPermissionsTeamId();
+        setPermissionsTeamId($this->option('team-id') ?: null);
 
         $role = $roleClass::findOrCreate($this->argument('name'), $this->argument('guard'));
         setPermissionsTeamId($teamIdAux);

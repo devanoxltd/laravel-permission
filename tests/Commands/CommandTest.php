@@ -1,17 +1,22 @@
 <?php
 
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
 use Spatie\Permission\Tests\TestSupport\TestModels\User;
 
-it('can create a role', function () {
+it('can create a role', function (?int $teamId) {
+    setPermissionsTeamId($teamId);
+
     Artisan::call('permission:create-role', ['name' => 'new-role']);
 
     expect(Role::where('name', 'new-role')->get())->toHaveCount(1);
     expect(Role::where('name', 'new-role')->first()->permissions)->toHaveCount(0);
-});
+    expect(getPermissionsTeamId())->toBe($teamId);
+})->with([null, 42]);
 
 it('can create a role with a specific guard', function () {
     Artisan::call('permission:create-role', [
@@ -122,6 +127,34 @@ it('can setup teams upgrade', function () {
     }
 });
 
+it('can setup teams upgrade with a renamed roles table', function (string $createdAs) {
+    $createTables = require __DIR__.'/../../database/migrations/create_permission_tables.php.stub';
+    $createTables->down();
+
+    config()->set('permission.testing', false); // otherwise the team column already exists
+    config()->set('permission.table_names.roles', $createdAs);
+    $createTables->up();
+
+    if ($createdAs !== 'acl_roles') {
+        Schema::rename($createdAs, 'acl_roles');
+        config()->set('permission.table_names.roles', 'acl_roles');
+    }
+
+    config()->set('permission.teams', true);
+    $addTeamsFields = require __DIR__.'/../../database/migrations/add_teams_fields.php.stub';
+    $addTeamsFields->up();
+
+    DB::table('acl_roles')->insert([
+        ['team_test_id' => 1, 'name' => 'new-role', 'guard_name' => 'web'],
+        ['team_test_id' => 2, 'name' => 'new-role', 'guard_name' => 'web'],
+    ]);
+
+    expect(DB::table('acl_roles')->count())->toBe(2);
+})->with([
+    'created with the new name' => 'acl_roles',
+    'renamed after creation' => 'roles',
+]);
+
 it('fails to setup teams when the teams feature is disabled', function () {
     config()->set('permission.teams', false);
 
@@ -193,6 +226,20 @@ it('shows an error when the teams migration cannot be created', function () {
     }
 
     expect(glob(database_path('migrations/*_add_teams_fields.php')))->toBeEmpty();
+});
+
+it('labels team columns with the team ids', function () {
+    config()->set('permission.teams', true);
+    app(PermissionRegistrar::class)->initializeCache();
+
+    Role::query()->delete();
+    Role::create(['name' => 'testRole_Team', 'team_test_id' => 9]);
+    Role::create(['name' => 'testRole_Team', 'team_test_id' => 5]);
+    Artisan::call('permission:show', ['guard' => 'web']);
+
+    $output = Artisan::output();
+
+    expect($output)->toMatch('/\|\s+\|\s+Team ID: 5\s+\|\s+Team ID: 9\s+\|/');
 });
 
 it('can setup permission type upgrade', function () {
@@ -276,14 +323,32 @@ it('can show roles by teams', function () {
 
     Role::where('name', 'testRole2')->delete();
     Role::create(['name' => 'testRole_2']);
-    Role::create(['name' => 'testRole_Team', 'team_test_id' => 1]);
-    Role::create(['name' => 'testRole_Team', 'team_test_id' => 2]); // same name different team
+    Role::create(['name' => 'testRole_Team', 'team_test_id' => 5]);
+    Role::create(['name' => 'testRole_Team', 'team_test_id' => 9]); // same name different team
     Artisan::call('permission:show');
 
     $output = Artisan::output();
 
-    expect($output)->toMatch('/\|\s+\|\s+Team ID: NULL\s+\|\s+Team ID: 1\s+\|\s+Team ID: 2\s+\|/');
+    expect($output)->toMatch('/\|\s+\|\s+Team ID: NULL\s+\|\s+Team ID: 5\s+\|\s+Team ID: 9\s+\|/');
     expect($output)->toMatch('/\|\s+\|\s+testRole\s+\|\s+testRole_2\s+\|\s+testRole_Team\s+\|\s+testRole_Team\s+\|/');
+});
+
+it('shows team ids and aligns permissions with roles when showing roles by teams', function () {
+    $this->setUpTeams();
+
+    Role::create(['name' => 'team-5-role', 'team_test_id' => 5])->givePermissionTo('edit-articles');
+    Role::create(['name' => 'team-9-role', 'team_test_id' => 9]);
+
+    Artisan::call('permission:show', ['guard' => 'web']);
+
+    $output = Artisan::output();
+
+    // Team ids and role names are separate header rows.
+    expect($output)->toMatch('/^\|\s+\|\s+Team ID: NULL\s+\|\s+Team ID: 5\s+\|\s+Team ID: 9\s+\|$/m');
+    expect($output)->toMatch('/^\|\s+\|\s+testRole\s+\|\s+testRole2\s+\|\s+team-5-role\s+\|\s+team-9-role\s+\|$/m');
+
+    // The permission is marked under the role that has it.
+    expect($output)->toMatch('/^\|\s+edit-articles\s+\|\s+·\s+\|\s+·\s+\|\s+✔\s+\|\s+·\s+\|$/m');
 });
 
 it('can respond to about command with default', function () {
@@ -382,6 +447,17 @@ it('warns when creating a role with team id but teams disabled', function () {
     expect($output)->toContain('Teams feature disabled, argument --team-id has no effect');
     expect(Role::where('name', 'new-role')->get())->toHaveCount(0);
 });
+
+it('does not change the team id when creating a role with team id but teams disabled', function (?int $teamId) {
+    setPermissionsTeamId($teamId);
+
+    Artisan::call('permission:create-role', [
+        'name' => 'new-role',
+        '--team-id' => 7,
+    ]);
+
+    expect(getPermissionsTeamId())->toBe($teamId);
+})->with([null, 42]);
 
 it('warns when creating a role with team id and the role already exists on the global team', function () {
     config()->set('permission.teams', true);

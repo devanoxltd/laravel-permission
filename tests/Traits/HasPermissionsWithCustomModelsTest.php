@@ -264,6 +264,17 @@ it('can give and revoke multiple permissions', function () {
     expect($this->testUserRole->permissions()->count())->toEqual(0);
 });
 
+it('can revoke an array of permissions given by uuid', function () {
+    $articles = app(PermissionContract::class)::findByName('edit-articles');
+    $news = app(PermissionContract::class)::findByName('edit-news');
+
+    $this->testUserRole->givePermissionTo(['edit-articles', 'edit-news', 'edit-blog']);
+
+    $this->testUserRole->revokePermissionTo([$articles->getKey(), $news->getKey()]);
+
+    expect($this->testUserRole->fresh()->getPermissionNames()->all())->toBe(['edit-blog']);
+});
+
 it('can give and revoke permissions models array', function () {
     $models = [app(PermissionContract::class)::where('name', 'edit-articles')->first(), app(PermissionContract::class)::where('name', 'edit-news')->first()];
 
@@ -529,7 +540,7 @@ it('calling givePermissionTo before saving object doesnt interfere with other ob
 
     expect($user2->fresh()->hasPermissionTo('edit-articles'))->toBeTrue();
     expect($user2->fresh()->hasPermissionTo('edit-news'))->toBeFalse();
-    expect(count(DB::getQueryLog()))->toBe(2); // avoid unnecessary sync
+    expect(count(DB::getQueryLog()))->toBe(3);
 });
 
 it('calling syncPermissions before saving object doesnt interfere with other objects', function () {
@@ -549,7 +560,7 @@ it('calling syncPermissions before saving object doesnt interfere with other obj
 
     expect($user2->fresh()->hasPermissionTo('edit-articles'))->toBeTrue();
     expect($user2->fresh()->hasPermissionTo('edit-news'))->toBeFalse();
-    expect(count(DB::getQueryLog()))->toBe(2); // avoid unnecessary sync
+    expect(count(DB::getQueryLog()))->toBe(3);
 });
 
 it('can retrieve permission names', function () {

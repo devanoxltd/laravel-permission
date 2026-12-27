@@ -58,7 +58,7 @@ Read more about this feature in our [Permission Types Documentation](docs/advanc
 
 ## Support us
 
-[<img src="https://github-ads.s3.eu-central-1.amazonaws.com/laravel-permission.jpg?t=1" width="419px" />](https://spatie.be/github-ad-click/laravel-permission)
+[<img src="https://spatie.be/github-ad-image/laravel-permission.jpg" width="419px" />](https://spatie.be/github-ad-click/laravel-permission)
 
 We invest a lot of resources into creating [best in class open source packages](https://spatie.be/open-source). You can support us by [buying one of our paid products](https://spatie.be/open-source/support-us).
 
@@ -94,7 +94,7 @@ We publish all received postcards [on our company website](https://spatie.be/en/
 
 - [Chris Brown](https://github.com/drbyte)
 - [Freek Van der Herten](https://github.com/freekmurze)
-- [All Contributors](../../contributors)
+- [All Contributors](../../graphs/contributors)
 
 This package is heavily based on [Jeffrey Way](https://twitter.com/jeffrey_way)'s awesome [Laracasts](https://laracasts.com) lessons
 on [permissions and roles](https://laracasts.com/series/whats-new-in-laravel-5-1/episodes/16). His original code

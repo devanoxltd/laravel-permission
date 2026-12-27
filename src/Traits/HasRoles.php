@@ -4,6 +4,7 @@ namespace Spatie\Permission\Traits;
 
 use BackedEnum;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\Pivot;
@@ -34,11 +35,15 @@ trait HasRoles
 
             $teams = app(PermissionRegistrar::class)->teams;
             app(PermissionRegistrar::class)->teams = false;
-            $model->roles()->detach();
-            if ($model instanceof Permission) {
-                $model->users()->detach();
+
+            try {
+                $model->roles()->detach();
+                if ($model instanceof Permission) {
+                    $model->users()->detach();
+                }
+            } finally {
+                app(PermissionRegistrar::class)->teams = $teams;
             }
-            app(PermissionRegistrar::class)->teams = $teams;
         });
     }
 
@@ -126,13 +131,7 @@ trait HasRoles
     public function teams(): BelongsToMany
     {
         if (! Config::teamsEnabled()) {
-            return $this->morphToMany(
-                Config::permissionModel(),
-                'model',
-                Config::modelHasRolesTable(),
-                Config::morphKey(),
-                Config::teamForeignKey()
-            )->whereRaw('1 = 0');
+            return $this->permissions()->whereRaw('1 = 0');
         }
 
         return $this->morphToMany(
@@ -263,13 +262,14 @@ trait HasRoles
         } else {
             $class = $model::class;
             $saved = false;
+            $relation = $model->roles();
 
             $class::saved(
-                function ($object) use ($roles, $model, $teamPivot, &$saved) {
+                function ($object) use ($roles, $model, $teamPivot, $relation, &$saved) {
                     if ($saved || $model->getKey() != $object->getKey()) {
                         return;
                     }
-                    $model->roles()->attach($roles, $teamPivot);
+                    $relation->syncWithPivotValues($roles, $teamPivot, false);
                     $model->unsetRelation('roles');
                     $saved = true;
                 }
@@ -324,8 +324,13 @@ trait HasRoles
      */
     public function syncRoles(...$roles): static
     {
-        if ($this->getModel()->exists) {
-            $this->collectRoles($roles);
+        if (! $this->getModel()->exists) {
+            return $this->assignRole($roles);
+        }
+
+        $this->collectRoles($roles);
+
+        return $this->roles()->getRelated()->getConnection()->transaction(function () use ($roles) {
             if (Config::eventsEnabled()) {
                 $currentRoles = $this->roles()->get();
                 if ($currentRoles->isNotEmpty()) {
@@ -335,9 +340,9 @@ trait HasRoles
                 $this->detachRoles();
                 $this->setRelation('roles', collect());
             }
-        }
 
-        return $this->assignRole($roles);
+            return $this->assignRole($roles);
+        });
     }
 
     /**
@@ -355,6 +360,10 @@ trait HasRoles
 
         if ($roles instanceof BackedEnum) {
             $roles = $roles->value;
+
+            if (is_int($roles)) {
+                return $this->hasRole($roles, $guard);
+            }
 
             return $this->roles
                 ->when($guard, fn ($q) => $q->where('guard_name', $guard))
@@ -377,7 +386,8 @@ trait HasRoles
         }
 
         if ($roles instanceof Role) {
-            return $this->roles->contains($roles->getKeyName(), $roles->getKey());
+            return ($guard ? $this->roles->where('guard_name', $guard) : $this->roles)
+                ->contains($roles->getKeyName(), $roles->getKey());
         }
 
         if (is_array($roles)) {
@@ -390,8 +400,12 @@ trait HasRoles
             return false;
         }
 
-        if ($roles instanceof Collection) {
+        if ($roles instanceof EloquentCollection) {
             return $roles->intersect($guard ? $this->roles->where('guard_name', $guard) : $this->roles)->isNotEmpty();
+        }
+
+        if ($roles instanceof Collection) {
+            return $this->hasRole($roles->all(), $guard);
         }
 
         throw new TypeError(__('permission::exception.unsupported_type_for_has_role'));
@@ -424,15 +438,21 @@ trait HasRoles
             $roles = $this->convertPipeToArray($roles);
         }
 
-        if (is_string($roles)) {
+        if (is_string($roles) || is_int($roles)) {
             return $this->hasRole($roles, $guard);
         }
 
         if ($roles instanceof Role) {
-            return $this->roles->contains($roles->getKeyName(), $roles->getKey());
+            return $this->hasRole($roles, $guard);
         }
 
-        $roles = collect()->make($roles)->map(fn ($role) => $role instanceof Role ? $role->name : enum_value($role));
+        $roles = collect()->make($roles);
+
+        if ($roles->contains(fn ($role) => is_int(enum_value($role)) || PermissionRegistrar::isUid(enum_value($role)))) {
+            return $roles->every(fn ($role) => $this->hasRole($role, $guard));
+        }
+
+        $roles = $roles->map(fn ($role) => $role instanceof Role ? $role->name : enum_value($role));
 
         $roleNames = $guard
             ? $this->roles->where('guard_name', $guard)->pluck('name')
@@ -467,7 +487,9 @@ trait HasRoles
         $roles = collect()->make($roles)->map(fn ($role) => $role instanceof Role ? $role->name : $role
         );
 
-        return $this->roles->count() == $roles->count() && $this->hasAllRoles($roles, $guard);
+        $assignedRoles = $guard ? $this->roles->where('guard_name', $guard) : $this->roles;
+
+        return $assignedRoles->count() == $roles->count() && $this->hasAllRoles($roles, $guard);
     }
 
     /**

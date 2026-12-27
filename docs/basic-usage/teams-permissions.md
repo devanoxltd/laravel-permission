@@ -21,8 +21,36 @@ Teams permissions can be enabled in the permission config file:
 Also, if you want to use a custom foreign key for teams you set it in the permission config file:
 ```php
 // config/permission.php
-'team_foreign_key' => 'custom_team_id',
+'column_names' => [
+    // ...
+    'team_foreign_key' => 'custom_team_id',
+],
 ```
+
+## Using Laravel's Starter Kits with Teams
+
+The `HasRoles` trait has a `teams()` relation. Laravel's starter kits with teams add a `HasTeams` trait to the `User` model that also has a `teams()` method, so using both causes a fatal error:
+
+```
+Trait method App\Concerns\HasTeams::teams has not been applied as App\Models\User::teams, because of collision with Spatie\Permission\Traits\HasRoles::teams
+```
+
+This happens whether or not the teams feature of this package is enabled. Keep the starter kit's `teams()`, since the kit relies on it, and give this package's relation another name:
+
+```php
+use App\Concerns\HasTeams;
+use Spatie\Permission\Traits\HasRoles;
+
+class User extends Authenticatable
+{
+    use HasRoles, HasTeams {
+        HasTeams::teams insteadof HasRoles;
+        HasRoles::teams as permissionTeams;
+    }
+}
+```
+
+The package does not call `teams()` itself, so roles and permissions keep working. Use `$user->permissionTeams` when you need the teams the user has roles in.
 
 ## Working with Teams Permissions
 
@@ -135,6 +163,28 @@ $user->hasPermissionTo('foo');
 $user->can('bar');
 // etc
 ```
+
+### Running a callback on another team
+
+Use `runOnAnotherTeam($team, $user, $callback)` to temporarily switch teams for a permission check or assignment. Pass a team ID or an instance of your configured team model, and a user model that uses `HasRoles`.
+
+This helper requires teams to be enabled and `permission.models.team` to be configured. The team must exist; an invalid model or unknown ID throws an `InvalidArgumentException` before the callback runs.
+
+```php
+use App\Models\Team;
+
+// config/permission.php: 'models' => [..., 'team' => Team::class]
+
+$canEdit = runOnAnotherTeam($team, $user, function () use ($user) {
+    return $user->can('edit-articles');
+});
+```
+
+The helper returns the callback's result. It restores the original team ID, including `null`, even if the callback throws. Exceptions still propagate to the caller, and nested calls restore their enclosing team's context.
+
+Before and after the callback, the helper clears the supplied user's loaded `roles` and `permissions` relations and wildcard permission index. Permission checks then reload data for the active team. It does not flush the shared permission cache or roll back database changes made by the callback.
+
+The active team ID is global to the current permission registrar. Only the supplied user's cached relations and wildcard index are cleared. If your callback uses other loaded user instances, you must clear their team-specific state too. The helper does not check whether the user belongs to the requested team; authorize that separately when needed.
 
 ## Defining a Super-Admin on Teams
 

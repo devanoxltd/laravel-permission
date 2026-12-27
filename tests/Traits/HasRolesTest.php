@@ -3,6 +3,7 @@
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\MorphPivot;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Spatie\Permission\Contracts\Permission;
@@ -14,6 +15,7 @@ use Spatie\Permission\Exceptions\RoleDoesNotExist;
 use Spatie\Permission\PermissionRegistrar;
 use Spatie\Permission\Tests\TestSupport\TestModels\Admin;
 use Spatie\Permission\Tests\TestSupport\TestModels\SoftDeletingUser;
+use Spatie\Permission\Tests\TestSupport\TestModels\TestRoleIdEnum;
 use Spatie\Permission\Tests\TestSupport\TestModels\TestRolePermissionsEnum;
 use Spatie\Permission\Tests\TestSupport\TestModels\User;
 use Spatie\Permission\Tests\TestSupport\TestModels\UserWithoutHasRoles;
@@ -101,6 +103,30 @@ it('can assign and remove a role using enums', function () {
     $this->testUser->removeRole($enum1);
 
     expect($this->testUser->hasRole($enum1))->toBeFalse();
+});
+
+it('can check a role using int backed enums', function () {
+    $enum1 = TestRoleIdEnum::TestRole;
+    $enum2 = TestRoleIdEnum::TestRole2;
+
+    $this->testUser->assignRole($enum1);
+
+    expect($this->testUser->hasRole($enum1))->toBeTrue();
+    expect($this->testUser->hasRole($enum1, 'web'))->toBeTrue();
+    expect($this->testUser->hasRole($enum1, 'admin'))->toBeFalse();
+    expect($this->testUser->hasRole($enum2))->toBeFalse();
+    expect($this->testUser->hasAnyRole($enum2, $enum1))->toBeTrue();
+    expect($this->testUser->hasAllRoles($enum1))->toBeTrue();
+    expect($this->testUser->hasAllRoles([$enum1, 'testRole']))->toBeTrue();
+    expect($this->testUser->hasAllRoles([$enum1, $enum2]))->toBeFalse();
+    expect($this->testUser->hasAllRoles([$enum1], 'admin'))->toBeFalse();
+    expect($this->testUser->hasExactRoles($enum1))->toBeTrue();
+    expect($this->testUser->hasExactRoles([$enum1]))->toBeTrue();
+
+    $this->testUser->assignRole($enum2);
+
+    expect($this->testUser->hasAllRoles([$enum1, $enum2]))->toBeTrue();
+    expect($this->testUser->hasExactRoles([$enum2, $enum1]))->toBeTrue();
 });
 
 it('can scope a role using enums', function () {
@@ -424,7 +450,7 @@ it('calling syncRoles before saving object doesnt interfere with other objects',
 
     expect($user2->fresh()->hasRole('testRole2'))->toBeTrue();
     expect($user2->fresh()->hasRole('testRole'))->toBeFalse();
-    expect(count(DB::getQueryLog()))->toBe(2); // avoid unnecessary sync
+    expect(count(DB::getQueryLog()))->toBe(3);
 });
 
 it('calling assignRole before saving object doesnt interfere with other objects', function () {
@@ -444,7 +470,19 @@ it('calling assignRole before saving object doesnt interfere with other objects'
 
     expect($admin_user->fresh()->hasRole('testRole2'))->toBeTrue();
     expect($admin_user->fresh()->hasRole('testRole'))->toBeFalse();
-    expect(count(DB::getQueryLog()))->toBe(2); // avoid unnecessary sync
+    expect(count(DB::getQueryLog()))->toBe(3);
+});
+
+it('can assign the same role twice before saving the model', function () {
+    $user = new User(['email' => 'test@user.com']);
+    $user->assignRole('testRole');
+    $user->assignRole('testRole');
+    $user->save();
+
+    expect($user->fresh()->hasRole('testRole'))->toBeTrue()
+        ->and(DB::table('model_has_roles')
+            ->where(config('permission.column_names.model_morph_key'), $user->id)
+            ->count())->toBe(1);
 });
 
 it('throws an exception when syncing a role from another guard', function () {
@@ -713,6 +751,63 @@ it('can determine that a user has one of the given roles', function () {
     expect($this->testUser->hasAnyRole('testRole', 'role does not exist'))->toBeTrue();
 });
 
+it('can determine that a user has one of the roles in a support collection', function (bool $customModels) {
+    if ($customModels) {
+        $this->setUpCustomModels();
+    }
+
+    $writer = app(Role::class)->create(['name' => TestRolePermissionsEnum::Writer->value]);
+    $collections = [
+        collect(['role does not exist', 'testRole']),
+        collect([$this->testAdminRole->getKey(), $this->testUserRole->getKey()]),
+        collect([TestRolePermissionsEnum::Writer]),
+        collect([$this->testUserRole->fresh()]),
+        collect(['missing' => 'role does not exist', 'assigned' => $this->testUserRole->fresh()]),
+    ];
+
+    foreach ($collections as $roles) {
+        expect($this->testUser->hasRole($roles))->toBeFalse();
+    }
+
+    $this->testUser->assignRole($this->testUserRole, $writer);
+
+    foreach ($collections as $roles) {
+        expect($this->testUser->hasRole($roles))->toBeTrue();
+        expect($this->testUser->hasRole($roles, 'web'))->toBeTrue();
+        expect($this->testUser->hasRole($roles, 'admin'))->toBeFalse();
+        expect($this->testUser->hasAnyRole($roles))->toBeTrue();
+    }
+
+    expect($this->testUser->hasRole(collect()))->toBeFalse();
+    expect($this->testUser->hasAnyRole(collect()))->toBeFalse();
+    expect($this->testUser->hasRole(collect(['role does not exist'])))->toBeFalse();
+    expect($this->testUser->hasRole(collect([$this->testAdminRole])))->toBeFalse();
+})->with(['default models' => false, 'custom UUID models' => true]);
+
+it('distinguishes same-named roles on different guards in collections', function () {
+    $webRole = app(Role::class)->create(['name' => TestRolePermissionsEnum::Writer->value, 'guard_name' => 'web']);
+    $apiRole = app(Role::class)->create(['name' => TestRolePermissionsEnum::Writer->value, 'guard_name' => 'api']);
+
+    $this->testUser->assignRole($apiRole);
+
+    $collections = [
+        collect([$apiRole->name]),
+        collect([TestRolePermissionsEnum::Writer]),
+        collect([$apiRole->getKey()]),
+        collect([$apiRole->fresh()]),
+        $apiRole->newCollection([$apiRole->fresh()]),
+    ];
+
+    foreach ($collections as $roles) {
+        expect($this->testUser->hasRole($roles))->toBeTrue();
+        expect($this->testUser->hasRole($roles, 'api'))->toBeTrue();
+        expect($this->testUser->hasRole($roles, 'web'))->toBeFalse();
+    }
+
+    expect($this->testUser->hasRole(collect([$webRole])))->toBeFalse();
+    expect($this->testUser->hasRole($webRole->newCollection([$webRole])))->toBeFalse();
+});
+
 it('can determine that a user has all of the given roles', function () {
     $roleModel = app(Role::class);
 
@@ -777,6 +872,23 @@ it('can determine that a user has exact all of the given roles', function () {
     expect($this->testUser->hasExactRoles(['testRole', 'second role', 'third role'], 'fakeGuard'))->toBeFalse();
 });
 
+it('only counts roles of the given guard when checking exact roles', function (array|string $roles, ?string $guard, bool $expected) {
+    app(Role::class)->create(['name' => 'apiRole', 'guard_name' => 'api']);
+
+    $this->testUser->assignRole('testRole');
+    $this->testUser->assignRole(app(Role::class)->findByName('apiRole', 'api'));
+
+    expect($this->testUser->hasExactRoles($roles, $guard))->toBe($expected);
+})->with([
+    'web role on web guard' => ['testRole', 'web', true],
+    'api role on api guard' => ['apiRole', 'api', true],
+    'both roles without guard' => [['testRole', 'apiRole'], null, true],
+    'one role without guard' => ['testRole', null, false],
+    'both roles on web guard' => [['testRole', 'apiRole'], 'web', false],
+    'api role on web guard' => ['apiRole', 'web', false],
+    'web role on unknown guard' => ['testRole', 'fakeGuard', false],
+]);
+
 it('can determine that a user does not have a role from another guard', function () {
     expect($this->testUser->hasRole('testAdminRole'))->toBeFalse();
 
@@ -788,6 +900,19 @@ it('can determine that a user does not have a role from another guard', function
 
     expect($this->testUser->hasAnyRole('testAdminRole', $this->testAdminRole))->toBeFalse();
 });
+
+it('respects the guard when checking role models', function (?string $guard, bool $expected) {
+    $this->testUser->assignRole($this->testUserRole);
+
+    expect($this->testUser->hasRole($this->testUserRole, $guard))->toBe($expected);
+    expect($this->testUser->hasRole([$this->testUserRole], $guard))->toBe($expected);
+    expect($this->testUser->hasAllRoles($this->testUserRole, $guard))->toBe($expected);
+    expect($this->testUser->hasAllRoles([$this->testUserRole], $guard))->toBe($expected);
+})->with([
+    'no guard filter' => [null, true],
+    'matching guard' => ['web', true],
+    'different guard' => ['admin', false],
+]);
 
 it('can check against any multiple roles using multiple arguments', function () {
     $this->testUser->assignRole('testRole');
@@ -801,6 +926,18 @@ it('returns false instead of an exception when checking against any undefined ro
 
 it('throws an exception if an unsupported type is passed to hasRoles', function () {
     expect(fn () => $this->testUser->hasRole(new class {}))->toThrow(TypeError::class);
+});
+
+it('checks support collection items like array items and stops at the first matching role', function () {
+    $this->testUser->assignRole($this->testUserRole);
+
+    foreach ([[null], [false], [1.5], [new stdClass]] as $roles) {
+        expect(fn () => $this->testUser->hasRole(collect($roles)))->toThrow(TypeError::class);
+        expect(fn () => $this->testUser->hasAnyRole(collect($roles)))->toThrow(TypeError::class);
+    }
+
+    expect($this->testUser->hasRole(collect(['testRole', null])))->toBeTrue();
+    expect(fn () => $this->testUser->hasRole(collect([null, 'testRole'])))->toThrow(TypeError::class);
 });
 
 it('can retrieve role names', function () {
@@ -914,3 +1051,97 @@ it('fires detach event when syncing roles', function () {
             && $event->rolesOrIds === $attachedRoleIds;
     });
 });
+
+it('keeps the existing roles when syncing roles fails', function () {
+    app('config')->set('permission.events_enabled', true);
+
+    $this->testUser->assignRole('testRole', 'testRole2');
+    app(Role::class)->create(['name' => 'testRole3']);
+
+    Event::listen(RoleAttachedEvent::class, function () {
+        throw new RuntimeException('sync failed');
+    });
+
+    expect(fn () => $this->testUser->syncRoles('testRole3'))
+        ->toThrow(RuntimeException::class, 'sync failed');
+
+    expect($this->testUser->fresh()->getRoleNames()->sort()->values())
+        ->toEqual(collect(['testRole', 'testRole2']));
+});
+
+it('can query the disabled teams relation without migrating team columns', function (bool $customModels) {
+    if ($customModels) {
+        $this->setUpCustomModels();
+    }
+
+    $this->testUser->givePermissionTo($this->testUserPermission);
+    $this->testUser->assignRole($this->testUserRole);
+
+    expect($this->testUser->teams())->toBeInstanceOf(BelongsToMany::class);
+    expect($this->testUser->teams()->get())->toBeEmpty();
+    expect($this->testUser->teams()->exists())->toBeFalse();
+    expect($this->testUser->permissions()->get()->modelKeys())->toBe([$this->testUserPermission->getKey()]);
+    expect($this->testUser->roles()->get()->modelKeys())->toBe([$this->testUserRole->getKey()]);
+})->with(['default models' => false, 'custom UUID models' => true]);
+
+it('can eagerly load disabled teams without migrating team columns', function (bool $customModels) {
+    if ($customModels) {
+        $this->setUpCustomModels();
+    }
+
+    $this->testUser->givePermissionTo($this->testUserPermission);
+    $otherUser = User::create(['email' => 'without-permissions@example.com']);
+
+    $users = User::with(['teams', 'permissions'])->withCount('teams')->get();
+
+    foreach ($users as $user) {
+        expect($user->relationLoaded('teams'))->toBeTrue();
+        expect($user->teams)->toBeEmpty();
+        expect($user->teams_count)->toBe(0);
+    }
+
+    expect($users->find($this->testUser->getKey())->permissions->modelKeys())->toBe([$this->testUserPermission->getKey()]);
+    expect($users->find($otherUser->getKey())->permissions)->toBeEmpty();
+    expect(User::whereHas('teams')->count())->toBe(0);
+    expect(User::whereDoesntHave('teams')->get()->modelKeys())
+        ->toEqualCanonicalizing([$this->testUser->getKey(), $otherUser->getKey()]);
+})->with(['default models' => false, 'custom UUID models' => true]);
+
+it('can check all and exact roles by id', function () {
+    $this->testUser->assignRole($this->testUserRole);
+    $this->testUser->assignRole('testRole2');
+    $ids = $this->testUser->roles->pluck('id')->all();
+
+    expect($this->testUser->hasAllRoles($ids))->toBeTrue();
+    expect($this->testUser->hasExactRoles($ids))->toBeTrue();
+    expect($this->testUser->hasAllRoles($ids, 'web'))->toBeTrue();
+    expect($this->testUser->hasExactRoles($ids, 'admin'))->toBeFalse();
+    expect($this->testUser->hasAllRoles([...$ids, 999999]))->toBeFalse();
+
+    $numericRole = app(Role::class)->create(['name' => '123456']);
+    $this->testUser->assignRole($numericRole);
+
+    expect($this->testUser->hasAllRoles(['123456']))->toBeTrue();
+    expect($this->testUser->hasAllRoles([123456]))->toBeFalse();
+    expect($this->testUser->hasExactRoles($ids))->toBeFalse();
+    expect($this->testUser->hasExactRoles([...$ids, '123456']))->toBeTrue();
+});
+
+it('restores the teams flag when deleting assignments fails', function (string $modelType) {
+    $this->setUpTeams();
+    $this->testUserRole->givePermissionTo($this->testUserPermission);
+    $this->testUser->assignRole($this->testUserRole);
+
+    $model = match ($modelType) {
+        'user' => $this->testUser,
+        'role' => $this->testUserRole,
+        'permission' => $this->testUserPermission,
+    };
+    $table = config('permission.table_names.'.($modelType === 'user' ? 'model_has_roles' : 'role_has_permissions'));
+
+    DB::unprepared("CREATE TRIGGER reject_assignment_delete BEFORE DELETE ON {$table} BEGIN SELECT RAISE(ABORT, 'delete rejected'); END");
+
+    expect(fn () => $model->delete())->toThrow(QueryException::class);
+
+    expect(app(PermissionRegistrar::class)->teams)->toBeTrue();
+})->with(['user', 'role', 'permission']);

@@ -10,9 +10,12 @@ use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Contracts\Cache\Store;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Spatie\Permission\Contracts\Permission;
 use Spatie\Permission\Contracts\PermissionsTeamResolver;
 use Spatie\Permission\Contracts\Role;
+use Spatie\Permission\Models\Permission as PermissionModel;
+use Spatie\Permission\Models\Role as RoleModel;
 
 class PermissionRegistrar
 {
@@ -50,6 +53,12 @@ class PermissionRegistrar
 
     private array $wildcardPermissionsIndex = [];
 
+    /** @var array<string, array<string, array<int|string, int>>> */
+    private array $permissionsLookupIndex = [];
+
+    /** @var array<int, array{Model, array<string, mixed>}> */
+    private array $returnedPermissions = [];
+
     private bool $isLoadingPermissions = false;
 
     public function __construct(CacheManager $cacheManager)
@@ -75,6 +84,13 @@ class PermissionRegistrar
         $this->pivotRole = config('permission.column_names.role_pivot_key') ?: 'role_id';
         $this->pivotPermission = config('permission.column_names.permission_pivot_key') ?: 'permission_id';
 
+        // Re-resolve the cache manager from the container on every call, rather than
+        // trusting the instance captured in the constructor. Long-lived registrars
+        // (Octane, or apps that rebind the 'cache' singleton on tenant switch, e.g.
+        // spatie/laravel-multitenancy's PrefixCacheTask) would otherwise keep asking
+        // a stale CacheManager for a store and get one memoised under the previous
+        // cache prefix.
+        $this->cacheManager = app('cache');
         $this->cache = $this->getCacheStoreFromConfig();
 
         // Discard any in-memory permissions/roles loaded under the previous cache config,
@@ -119,7 +135,7 @@ class PermissionRegistrar
     public function registerPermissions(Gate $gate): bool
     {
         $gate->before(function (Authorizable $user, string $ability, array &$args = []) {
-            if (is_string($args[0] ?? null) && ! class_exists($args[0])) {
+            if (is_string($args[0] ?? null) && array_key_exists($args[0], config('auth.guards') ?? [])) {
                 $guard = array_shift($args);
             }
             if (method_exists($user, 'checkPermissionTo')) {
@@ -136,6 +152,8 @@ class PermissionRegistrar
     public function forgetCachedPermissions(): bool
     {
         $this->permissions = null;
+        $this->permissionsLookupIndex = [];
+        $this->returnedPermissions = [];
         $this->forgetWildcardPermissionIndex();
 
         return $this->cache->forget($this->cacheKey);
@@ -154,11 +172,15 @@ class PermissionRegistrar
 
     public function getWildcardPermissionIndex(Model $record): array
     {
-        if (isset($this->wildcardPermissionsIndex[$record::class][$record->getKey()])) {
-            return $this->wildcardPermissionsIndex[$record::class][$record->getKey()];
+        // Permissions differ per team, so the index must be keyed by team too;
+        // otherwise a check after switching teams reuses the previous team's index.
+        $teamId = $this->teams ? (string) $this->getPermissionsTeamId() : '';
+
+        if (isset($this->wildcardPermissionsIndex[$record::class][$record->getKey()][$teamId])) {
+            return $this->wildcardPermissionsIndex[$record::class][$record->getKey()][$teamId];
         }
 
-        return $this->wildcardPermissionsIndex[$record::class][$record->getKey()] = app($record->getWildcardClass(), ['record' => $record])->getIndex();
+        return $this->wildcardPermissionsIndex[$record::class][$record->getKey()][$teamId] = app($record->getWildcardClass(), ['record' => $record])->getIndex();
     }
 
     /**
@@ -169,6 +191,8 @@ class PermissionRegistrar
     public function clearPermissionsCollection(): void
     {
         $this->permissions = null;
+        $this->permissionsLookupIndex = [];
+        $this->returnedPermissions = [];
         $this->wildcardPermissionsIndex = [];
         $this->isLoadingPermissions = false;
     }
@@ -214,6 +238,8 @@ class PermissionRegistrar
 
             $this->permissions = $this->getHydratedPermissionCollection();
 
+            $this->indexPermissionsForLookup();
+
             $this->cachedRoles = $this->alias = $this->except = [];
         } finally {
             // Always release the loading flag, even if an exception occurs
@@ -228,6 +254,14 @@ class PermissionRegistrar
     {
         $this->loadPermissions();
 
+        if ($onlyOne && ($indexed = $this->getIndexedPermission($params)) !== false) {
+            if ($indexed) {
+                $this->rememberReturnedPermission($indexed);
+            }
+
+            return new Collection($indexed ? [$indexed] : []);
+        }
+
         $method = $onlyOne ? 'first' : 'filter';
 
         $permissions = $this->permissions->$method(static function ($permission) use ($params) {
@@ -239,7 +273,127 @@ class PermissionRegistrar
             $permissions = new Collection($permissions ? [$permissions] : []);
         }
 
+        if ($this->permissionsLookupIndex) {
+            foreach ($permissions as $permission) {
+                $this->rememberReturnedPermission($permission);
+            }
+        }
+
         return $permissions;
+    }
+
+    private function indexPermissionsForLookup(): void
+    {
+        $this->permissionsLookupIndex = [];
+        $this->returnedPermissions = [];
+
+        if ($this->permissions->isEmpty()) {
+            return;
+        }
+
+        if (! array_is_list($this->permissions->all())) {
+            return;
+        }
+
+        // Hydration clones one model, so every permission has the same class and casts.
+        $permission = $this->permissions[0];
+
+        if ($permission::class !== PermissionModel::class) {
+            return;
+        }
+
+        if ($permission->getCasts() !== ['id' => 'int']) {
+            return;
+        }
+
+        $index = ['name' => [], 'id' => []];
+
+        foreach ($this->permissions as $position => $permission) {
+            $attributes = $permission->getAttributes();
+
+            if (! is_string($attributes['name'] ?? null)) {
+                return;
+            }
+
+            if (! is_string($attributes['guard_name'] ?? null)) {
+                return;
+            }
+
+            if (! isset($attributes['id'])) {
+                return;
+            }
+
+            $permissionId = $permission->getKey();
+
+            if (! is_int($permissionId)) {
+                return;
+            }
+
+            $guardName = $attributes['guard_name'];
+
+            $index['name'][$guardName][$attributes['name']] ??= $position;
+            $index['id'][$guardName][$permissionId] ??= $position;
+        }
+
+        $this->permissionsLookupIndex = $index;
+    }
+
+    /**
+     * Return false when the lookup needs the original loose-comparison filter.
+     */
+    private function getIndexedPermission(array $params): Model|null|false
+    {
+        if (count($params) !== 2 || ! array_key_exists('guard_name', $params)) {
+            return false;
+        }
+
+        $attribute = array_key_first(array_diff_key($params, ['guard_name' => true]));
+
+        if (! isset($this->permissionsLookupIndex[$attribute])) {
+            return false;
+        }
+
+        if (! is_string($params['guard_name']) || is_numeric($params['guard_name'])) {
+            return false;
+        }
+
+        $value = $params[$attribute];
+
+        if ($attribute === 'name' && (! is_string($value) || is_numeric($value))) {
+            return false;
+        }
+
+        if ($attribute === 'id' && ! is_int($value)) {
+            if (! is_string($value) || (string) (int) $value !== $value) {
+                return false;
+            }
+        }
+
+        $position = $this->permissionsLookupIndex[$attribute][$params['guard_name']][$value] ?? null;
+
+        // An early hit needs fewer model reads through the original filter.
+        if ($position !== null && $position < count($this->returnedPermissions)) {
+            return false;
+        }
+
+        // Returned models are shared and mutable, even after syncOriginal().
+        // Checking only the candidate would miss an earlier model renamed to match it.
+        foreach ($this->returnedPermissions as [$permission, $attributes]) {
+            if ($permission->getCasts() !== ['id' => 'int'] || $permission->getAttributes() !== $attributes) {
+                $this->permissionsLookupIndex = $this->returnedPermissions = [];
+
+                return false;
+            }
+        }
+
+        return $position === null ? null : $this->permissions[$position];
+    }
+
+    private function rememberReturnedPermission(Model $permission): void
+    {
+        $this->returnedPermissions[spl_object_id($permission)] ??= [
+            $permission, $permission->getAttributes(),
+        ];
     }
 
     public function getPermissionClass(): string
@@ -295,7 +449,59 @@ class PermissionRegistrar
 
     protected function getPermissionsWithRoles(): Collection
     {
-        return $this->permissionClass::select()->with('roles')->get();
+        // Custom hydration, scopes and observers can change the attributes being cached.
+        if ($this::class !== self::class || $this->permissionClass !== PermissionModel::class || $this->roleClass !== RoleModel::class) {
+            return $this->permissionClass::select()->with('roles')->get();
+        }
+
+        foreach ([new PermissionModel, new RoleModel] as $model) {
+            if ($model->getGlobalScopes() || $model::getEventDispatcher()?->hasListeners('eloquent.retrieved: '.$model::class)) {
+                return $this->permissionClass::select()->with('roles')->get();
+            }
+        }
+
+        $permissions = $this->permissionClass::select()->get();
+
+        if ($permissions->isEmpty()) {
+            return $permissions;
+        }
+
+        $relation = Relation::noConstraints(fn () => $permissions->first()->roles());
+        $relation->addEagerConstraints($permissions->all());
+
+        $roleInstance = $relation->getRelated()->newInstance([], true);
+        $permissionKeyColumn = 'pivot_'.$relation->getForeignPivotKeyName();
+        $query = $relation->getQuery()->select([
+            $roleInstance->qualifyColumn('*'),
+            $relation->getQualifiedForeignPivotKeyName().' as '.$permissionKeyColumn,
+        ])->toBase();
+        $rolesByKey = [];
+        $rolesByPermission = [];
+
+        // Avoid allocating a Role and Pivot model for every role-permission link.
+        foreach ($query->cursor() as $row) {
+            $attributes = (array) $row;
+            $permissionKey = (string) $attributes[$permissionKeyColumn];
+
+            foreach (array_keys($attributes) as $column) {
+                if (str_starts_with($column, 'pivot_')) {
+                    unset($attributes[$column]);
+                }
+            }
+
+            $roleKey = $attributes[$roleInstance->getKeyName()];
+            $rolesByPermission[$permissionKey][] = $rolesByKey[$roleKey] ??= (clone $roleInstance)->setRawAttributes($attributes, true);
+        }
+
+        $parentKey = $relation->getParentKeyName();
+
+        foreach ($permissions as $permission) {
+            $permission->setRelation('roles', $relation->getRelated()->newCollection(
+                $rolesByPermission[(string) $permission->getAttribute($parentKey)] ?? []
+            ));
+        }
+
+        return $permissions;
     }
 
     /**

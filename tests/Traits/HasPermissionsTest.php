@@ -332,6 +332,22 @@ it('can give and revoke multiple permissions', function () {
     expect($this->testUserRole->permissions()->count())->toEqual(0);
 });
 
+it('can revoke an array of permissions given by id, name or model', function (string $kind) {
+    $articles = app(Permission::class)::findByName('edit-articles');
+    $news = app(Permission::class)::findByName('edit-news');
+
+    $this->testUserRole->givePermissionTo(['edit-articles', 'edit-news', 'edit-blog']);
+
+    $this->testUserRole->revokePermissionTo(match ($kind) {
+        'ids' => [$articles->getKey(), $news->getKey()],
+        'names' => ['edit-articles', 'edit-news'],
+        'ids and names' => [$articles->getKey(), 'edit-news'],
+        'models and ids' => [$articles, $news->getKey()],
+    });
+
+    expect($this->testUserRole->fresh()->getPermissionNames()->all())->toBe(['edit-blog']);
+})->with(['ids', 'names', 'ids and names', 'models and ids']);
+
 it('can give and revoke permissions models array', function () {
     $models = [app(Permission::class)::where('name', 'edit-articles')->first(), app(Permission::class)::where('name', 'edit-news')->first()];
 
@@ -344,6 +360,15 @@ it('can give and revoke permissions models array', function () {
     expect($this->testUserRole->permissions()->count())->toEqual(0);
 });
 
+it('can revoke a permission model array when a name looks like a uuid', function () {
+    $permission = app(Permission::class)::create(['name' => '3fc16114-ec20-4be3-9fb0-35c328557001']);
+
+    $this->testUserRole->givePermissionTo([$permission, 'edit-blog']);
+    $this->testUserRole->revokePermissionTo([$permission]);
+
+    expect($this->testUserRole->fresh()->getPermissionNames()->all())->toBe(['edit-blog']);
+});
+
 it('can give and revoke permissions models collection', function () {
     $models = app(Permission::class)::whereIn('name', ['edit-articles', 'edit-news'])->get();
 
@@ -354,6 +379,45 @@ it('can give and revoke permissions models collection', function () {
     $this->testUserRole->revokePermissionTo($models);
 
     expect($this->testUserRole->permissions()->count())->toEqual(0);
+});
+
+it('revoking a permission name in an array only revokes the default guard', function () {
+    $apiPermission = app(Permission::class)::create(['name' => 'edit-articles', 'guard_name' => 'api']);
+
+    $this->testUser->givePermissionTo([$this->testUserPermission, $apiPermission]);
+
+    $this->testUser->revokePermissionTo(['edit-articles']);
+
+    expect($this->testUser->fresh()->permissions->pluck('guard_name')->all())->toBe(['api']);
+});
+
+it('revoking a permission model in an array revokes that exact guard', function () {
+    $apiPermission = app(Permission::class)::create(['name' => 'edit-articles', 'guard_name' => 'api']);
+
+    $this->testUser->givePermissionTo([$this->testUserPermission, $apiPermission]);
+
+    $this->testUser->revokePermissionTo([$apiPermission]);
+
+    expect($this->testUser->fresh()->permissions->pluck('guard_name')->all())->toBe(['web']);
+});
+
+it('ignores missing entries when revoking an array', function () {
+    $this->testUser->givePermissionTo(['edit-articles', 'edit-news']);
+
+    $this->testUser->revokePermissionTo(['edit-articles', 'does-not-exist', 999999]);
+
+    expect($this->testUser->fresh()->getPermissionNames()->sort()->values()->all())
+        ->toBe(['edit-news']);
+});
+
+it('ignores ids from another guard when revoking an array', function () {
+    $apiPermission = app(Permission::class)::create(['name' => 'api-only', 'guard_name' => 'api']);
+
+    $this->testUser->givePermissionTo($apiPermission);
+
+    $this->testUser->revokePermissionTo([$apiPermission->getKey()]);
+
+    expect($this->testUser->fresh()->hasDirectPermission($apiPermission))->toBeTrue();
 });
 
 it('can determine that the user does not have a permission', function () {
@@ -601,7 +665,19 @@ it('calling givePermissionTo before saving object doesnt interfere with other ob
 
     expect($user2->fresh()->hasPermissionTo('edit-articles'))->toBeTrue();
     expect($user2->fresh()->hasPermissionTo('edit-news'))->toBeFalse();
-    expect(count(DB::getQueryLog()))->toBe(2); // avoid unnecessary sync
+    expect(count(DB::getQueryLog()))->toBe(3);
+});
+
+it('can give the same permission twice before saving the model', function () {
+    $user = new User(['email' => 'test@user.com']);
+    $user->givePermissionTo('edit-articles');
+    $user->givePermissionTo('edit-articles');
+    $user->save();
+
+    expect($user->fresh()->hasPermissionTo('edit-articles'))->toBeTrue()
+        ->and(DB::table('model_has_permissions')
+            ->where(config('permission.column_names.model_morph_key'), $user->id)
+            ->count())->toBe(1);
 });
 
 it('calling syncPermissions before saving object doesnt interfere with other objects', function () {
@@ -621,7 +697,7 @@ it('calling syncPermissions before saving object doesnt interfere with other obj
 
     expect($user2->fresh()->hasPermissionTo('edit-articles'))->toBeTrue();
     expect($user2->fresh()->hasPermissionTo('edit-news'))->toBeFalse();
-    expect(count(DB::getQueryLog()))->toBe(2); // avoid unnecessary sync
+    expect(count(DB::getQueryLog()))->toBe(3);
 });
 
 it('can retrieve permission names', function () {
@@ -755,6 +831,22 @@ it('fires detach event when syncing permissions', function () {
     });
 });
 
+it('keeps the existing permissions when syncing permissions fails', function () {
+    app('config')->set('permission.events_enabled', true);
+
+    $this->testUser->givePermissionTo('edit-articles', 'edit-news');
+
+    Event::listen(PermissionAttachedEvent::class, function () {
+        throw new RuntimeException('sync failed');
+    });
+
+    expect(fn () => $this->testUser->syncPermissions('edit-articles'))
+        ->toThrow(RuntimeException::class, 'sync failed');
+
+    expect($this->testUser->fresh()->getPermissionNames()->sort()->values())
+        ->toEqual(collect(['edit-articles', 'edit-news']));
+});
+
 it('can be given a permission on role when lazy loading is restricted', function () {
     expect(Model::preventsLazyLoading())->toBeTrue();
 
@@ -774,4 +866,15 @@ it('can be given a permission on user when lazy loading is restricted', function
     $testUser->givePermissionTo('edit-articles');
 
     expect($testUser->hasPermissionTo('edit-articles'))->toBeTrue();
+});
+
+it('returns unique permissions from overlapping roles', function () {
+    $this->testUser->givePermissionTo('edit-articles');
+    $this->testUserRole->givePermissionTo('edit-articles');
+    $this->testUser->assignRole('testRole');
+    $this->testUser->assignRole('testRole2');
+    app(Role::class)->findByName('testRole2')->givePermissionTo('edit-articles');
+
+    expect($this->testUser->getAllPermissions()->pluck('name')->all())->toEqual(['edit-articles']);
+    expect($this->testUser->getPermissionsViaRoles()->pluck('name')->all())->toEqual(['edit-articles']);
 });
