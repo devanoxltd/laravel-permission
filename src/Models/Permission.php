@@ -59,7 +59,16 @@ class Permission extends Model implements PermissionContract
         $permission = static::getPermission(['name' => $attributes['name'], 'guard_name' => $attributes['guard_name']]);
 
         if ($permission) {
-            throw PermissionAlreadyExists::create($attributes['name'], $attributes['guard_name']);
+            $permissionExists = static::query()
+                ->where('name', $attributes['name'])
+                ->where('guard_name', $attributes['guard_name'])
+                ->exists();
+
+            if ($permissionExists) {
+                throw PermissionAlreadyExists::create($attributes['name'], $attributes['guard_name']);
+            }
+
+            app(PermissionRegistrar::class)->forgetCachedPermissions();
         }
 
         return static::query()->create($attributes);
@@ -144,6 +153,17 @@ class Permission extends Model implements PermissionContract
         $permission = static::getPermission(['name' => $name, 'guard_name' => $guardName]);
 
         if (! $permission) {
+            return static::query()->create(['name' => $name, 'guard_name' => $guardName]);
+        }
+
+        $permissionExists = static::query()
+            ->where('name', $name)
+            ->where('guard_name', $guardName)
+            ->exists();
+
+        if (! $permissionExists) {
+            app(PermissionRegistrar::class)->forgetCachedPermissions();
+
             return static::query()->create(['name' => $name, 'guard_name' => $guardName]);
         }
 
